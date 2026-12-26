@@ -1,0 +1,118 @@
+name: Android
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Install NDK and CMake for the Opus build
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Prepare release signing (if secrets exist)
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            {
+              echo "KEYSTORE_FILE=$RUNNER_TEMP/release.p12"
+              echo "KEYSTORE_PASS=$KEYSTORE_PASS"
+              echo "KEY_ALIAS=$KEY_ALIAS"
+              echo "KEY_PASS=$KEY_PASS"
+            } >> "$GITHUB_ENV"
+            echo "Release keystore configured."
+          else
+            echo "KEYSTORE_B64 not set: release APK will be signed with the debug key."
+          fi
+
+      - name: Verify release keystore
+        if: env.KEYSTORE_FILE != ''
+        run: |
+          # Reports only lengths and pass/fail, never secret values.
+          echo "Lengths: KEYSTORE_PASS=${#KEYSTORE_PASS} KEY_PASS=${#KEY_PASS} KEY_ALIAS=${#KEY_ALIAS} keystore=$(stat -c %s "$KEYSTORE_FILE") bytes"
+          for v in KEYSTORE_PASS KEY_PASS KEY_ALIAS; do
+            case "${!v}" in *[[:space:]]*|*=*) echo "::warning::$v contains whitespace or '='";; esac
+          done
+          java -version 2>&1 | head -1
+          if keytool -list -keystore "$KEYSTORE_FILE" -storetype pkcs12 -storepass "$KEYSTORE_PASS" > "$RUNNER_TEMP/ks.txt" 2>&1; then
+            echo "keytool opened the keystore with KEYSTORE_PASS"
+            grep -c PrivateKeyEntry "$RUNNER_TEMP/ks.txt" | sed 's/^/PrivateKeyEntry count: /'
+            if keytool -list -keystore "$KEYSTORE_FILE" -storetype pkcs12 -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" > /dev/null 2>&1; then
+              echo "Alias KEY_ALIAS found"
+            else
+              echo "::error::Alias KEY_ALIAS not found in keystore"
+            fi
+          else
+            echo "::error::keytool could not open the keystore:"; sed 's/^/  /' "$RUNNER_TEMP/ks.txt" | head -5
+          fi
+
+      - name: Compute version
+        run: |
+          echo "VERSION_CODE=${{ github.run_number }}" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "VERSION_NAME=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION_NAME=0.1.0-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Lint, unit tests, release APK
+        run: gradle --no-daemon --continue lint testDebugUnitTest assembleRelease
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/*.apk "dist/Intercom-${VERSION_NAME}.apk"
+          ls -l dist
+
+      - name: Upload APK
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Intercom-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Upload lint and test reports
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            **/build/reports/lint-results*
+            **/build/reports/tests/
+            **/build/test-results/
+          if-no-files-found: ignore
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
+          generate_release_notes: true
