@@ -29,7 +29,6 @@ class SessionCrypto(sendKey: ByteArray, recvKey: ByteArray) {
     private val sendLock = Any()
     private val recvLock = Any()
     private val sendCipher: Cipher = Cipher.getInstance("ChaCha20-Poly1305")
-    private val recvCipher: Cipher = Cipher.getInstance("ChaCha20-Poly1305")
     private var sendCounter = 0L
     private var highest = -1L
     private var bitmap = 0L
@@ -52,6 +51,9 @@ class SessionCrypto(sendKey: ByteArray, recvKey: ByteArray) {
         return synchronized(recvLock) {
             val plain: ByteArray
             try {
+                // Fresh instance per packet: some JCA providers refuse to re-init a cipher with
+                // the key/nonce of its previous operation, which a duplicate or retry would hit.
+                val recvCipher = Cipher.getInstance("ChaCha20-Poly1305")
                 recvCipher.init(Cipher.DECRYPT_MODE, recvKeySpec, IvParameterSpec(nonce(header.counter)))
                 recvCipher.updateAAD(wire, 0, PacketCodec.HEADER_SIZE)
                 plain = recvCipher.doFinal(wire, PacketCodec.HEADER_SIZE, wire.size - PacketCodec.HEADER_SIZE)
